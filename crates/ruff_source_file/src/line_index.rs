@@ -1,3 +1,9 @@
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, __m256i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+    _mm_set1_epi8, _mm_setzero_si128, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+    _mm256_or_si256, _mm256_set1_epi8, _mm256_setzero_si256,
+};
 use std::cell::Cell;
 use std::fmt;
 use std::fmt::{Debug, Formatter};
@@ -37,24 +43,7 @@ impl LineIndex {
 
         assert!(u32::try_from(bytes.len()).is_ok());
 
-        for i in memchr::memchr2_iter(b'\n', b'\r', bytes) {
-            // Skip `\r` in `\r\n` sequences (only count the `\n`).
-            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-                continue;
-            }
-            // SAFETY: Assertion above guarantees `i <= u32::MAX`
-            #[expect(clippy::cast_possible_truncation)]
-            line_starts.push(TextSize::from(i as u32) + TextSize::from(1));
-        }
-
-        // Determine whether the source text is ASCII.
-        //
-        // Empirically, this simple loop is auto-vectorized by LLVM and benchmarks faster than both
-        // `str::is_ascii()` and hand-written SIMD.
-        let mut has_non_ascii = false;
-        for byte in bytes {
-            has_non_ascii |= !byte.is_ascii();
-        }
+        let has_non_ascii = scan_lines_and_ascii(bytes, &mut line_starts);
 
         let kind = if has_non_ascii {
             IndexKind::Utf8
@@ -603,6 +592,388 @@ enum IndexKind {
     Utf8,
 }
 
+/// Scans `bytes` to append every line-start offset (after `\n`, `\r\n`, or bare `\r`) to
+/// `line_starts` and returns whether `bytes` contains any non-ASCII byte (`>= 0x80`).
+///
+/// Caller must ensure `bytes.len() <= u32::MAX as usize`.
+fn scan_lines_and_ascii(bytes: &[u8], line_starts: &mut Vec<TextSize>) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len() < 16 {
+            return scan_tail_scalar(bytes, 0, false, line_starts);
+        }
+        if bytes.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+            #[expect(
+                unsafe_code,
+                reason = "AVX2 availability is checked at runtime via is_x86_feature_detected"
+            )]
+            // SAFETY: Runtime feature check guarantees AVX2 is supported on this CPU.
+            return unsafe { scan_avx2(bytes, line_starts) };
+        }
+        #[expect(unsafe_code, reason = "SSE2 is guaranteed on all x86_64 targets")]
+        // SAFETY: SSE2 is part of the baseline x86_64 target ABI.
+        return unsafe { scan_sse2(bytes, line_starts) };
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        scan_lines_and_ascii_fallback(bytes, line_starts)
+    }
+}
+
+/// Portable two-pass fallback using `memchr` (which dispatches to NEON on `aarch64` and
+/// `simd128` on `wasm32`) plus an LLVM auto-vectorized ASCII scan.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn scan_lines_and_ascii_fallback(bytes: &[u8], line_starts: &mut Vec<TextSize>) -> bool {
+    for i in memchr::memchr2_iter(b'\n', b'\r', bytes) {
+        // Skip `\r` in `\r\n` sequences (only count the `\n`).
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            continue;
+        }
+        // Caller guarantees `bytes.len() <= u32::MAX`, so `i < u32::MAX`.
+        #[expect(clippy::cast_possible_truncation)]
+        line_starts.push(TextSize::from(i as u32) + TextSize::from(1));
+    }
+
+    // Determine whether the source text is ASCII.
+    //
+    // Empirically, this simple loop is auto-vectorized by LLVM and benchmarks faster than
+    // `str::is_ascii()`.
+    let mut has_non_ascii = false;
+    for byte in bytes {
+        has_non_ascii |= !byte.is_ascii();
+    }
+    has_non_ascii
+}
+
+/// Pushes `base + bit_index` for every set bit in `emit`, reserving capacity once per chunk.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[expect(
+    unsafe_code,
+    reason = "batch-writes verified popcount elements into reserved Vec spare capacity"
+)]
+fn push_mask(line_starts: &mut Vec<TextSize>, base: u32, mut emit: u64) {
+    let count = emit.count_ones() as usize;
+    if line_starts.capacity() - line_starts.len() < count {
+        line_starts.reserve(count);
+    }
+    let mut len = line_starts.len();
+    let dst = line_starts.as_mut_ptr();
+    while emit != 0 {
+        let tz = emit.trailing_zeros();
+        // SAFETY: `capacity - old_len >= count` and this loop runs exactly `count` times,
+        // so `dst.add(len)` is always within the allocated capacity.
+        unsafe {
+            dst.add(len).write(TextSize::from(base + tz));
+        }
+        len += 1;
+        emit &= emit - 1;
+    }
+    // SAFETY: Exactly `count` elements at `old_len..len` were initialized and `len <= capacity`.
+    unsafe {
+        line_starts.set_len(len);
+    }
+}
+
+/// Finishes scanning a short tail (`< 16` bytes) while resolving any pending `\r` carried from
+/// the preceding SIMD chunk.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn scan_tail_scalar(
+    tail: &[u8],
+    mut offset: u32,
+    mut pending_cr: bool,
+    line_starts: &mut Vec<TextSize>,
+) -> bool {
+    let mut non_ascii: u8 = 0;
+    for &b in tail {
+        non_ascii |= b;
+        if pending_cr {
+            if b != b'\n' {
+                line_starts.push(TextSize::from(offset));
+            }
+            pending_cr = false;
+        }
+        if b == b'\n' {
+            line_starts.push(TextSize::from(offset + 1));
+        } else if b == b'\r' {
+            pending_cr = true;
+        }
+        offset += 1;
+    }
+    if pending_cr {
+        line_starts.push(TextSize::from(offset));
+    }
+    (non_ascii & 0x80) != 0
+}
+
+/// Single-pass AVX2 scanner processing 128 bytes per iteration (4 x 32B) with 32B/16B/scalar tails.
+///
+/// Accumulates all input bytes via bitwise OR into a vector register (`non_ascii_vec`) to detect
+/// any high bit (`>= 0x80`) in the same memory sweep as `\n`/`\r` line-break detection.
+/// Carry state `pending_cr` holds a trailing `\r` at the last byte of the previous chunk so that
+/// `\r\n` pairs straddling chunk boundaries emit only the `\n` offset without rereading memory.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[expect(
+    unsafe_code,
+    reason = "uses x86_64 AVX2 intrinsics guarded by runtime CPU feature detection"
+)]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 and _mm_loadu_si128 perform unaligned loads"
+)]
+unsafe fn scan_avx2(bytes: &[u8], line_starts: &mut Vec<TextSize>) -> bool {
+    const LF: i8 = b'\n'.cast_signed();
+    const CR: i8 = b'\r'.cast_signed();
+    const CLEAR_TOP_BIT_U64: u64 = !(1u64 << 63);
+
+    let lf_splat = _mm256_set1_epi8(LF);
+    let cr_splat = _mm256_set1_epi8(CR);
+    let mut non_ascii_vec = _mm256_setzero_si256();
+    let mut pending_cr: u64 = 0;
+    let mut offset: u32 = 0;
+
+    let (chunks128, mut rem) = bytes.as_chunks::<128>();
+    for chunk in chunks128 {
+        let ptr = chunk.as_ptr();
+        // SAFETY: `chunk` is `[u8; 128]`, so unaligned 32-byte loads at offsets 0, 32, 64, 96
+        // are within bounds.
+        let (v0, v1, v2, v3) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(32).cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(64).cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(96).cast::<__m256i>()),
+            )
+        };
+        let or01 = _mm256_or_si256(v0, v1);
+        let or23 = _mm256_or_si256(v2, v3);
+        non_ascii_vec = _mm256_or_si256(non_ascii_vec, _mm256_or_si256(or01, or23));
+
+        let lf0 = _mm256_cmpeq_epi8(v0, lf_splat);
+        let lf1 = _mm256_cmpeq_epi8(v1, lf_splat);
+        let lf2 = _mm256_cmpeq_epi8(v2, lf_splat);
+        let lf3 = _mm256_cmpeq_epi8(v3, lf_splat);
+
+        let cr0 = _mm256_cmpeq_epi8(v0, cr_splat);
+        let cr1 = _mm256_cmpeq_epi8(v1, cr_splat);
+        let cr2 = _mm256_cmpeq_epi8(v2, cr_splat);
+        let cr3 = _mm256_cmpeq_epi8(v3, cr_splat);
+
+        let any_lf = _mm256_or_si256(_mm256_or_si256(lf0, lf1), _mm256_or_si256(lf2, lf3));
+        let any_cr = _mm256_or_si256(_mm256_or_si256(cr0, cr1), _mm256_or_si256(cr2, cr3));
+        let any_nl = _mm256_or_si256(any_lf, any_cr);
+
+        if _mm256_movemask_epi8(any_nl) != 0 {
+            let lf_lo = u64::from(_mm256_movemask_epi8(lf0).cast_unsigned())
+                | (u64::from(_mm256_movemask_epi8(lf1).cast_unsigned()) << 32);
+            let lf_hi = u64::from(_mm256_movemask_epi8(lf2).cast_unsigned())
+                | (u64::from(_mm256_movemask_epi8(lf3).cast_unsigned()) << 32);
+
+            if _mm256_movemask_epi8(any_cr) == 0 {
+                // Fast path for LF-only chunks (no `\r` anywhere in these 128 bytes).
+                if pending_cr != 0 {
+                    if (lf_lo & 1) == 0 {
+                        line_starts.push(TextSize::from(offset));
+                    }
+                    pending_cr = 0;
+                }
+                if lf_lo != 0 {
+                    push_mask(line_starts, offset + 1, lf_lo);
+                }
+                if lf_hi != 0 {
+                    push_mask(line_starts, offset + 65, lf_hi);
+                }
+            } else {
+                let cr_lo = u64::from(_mm256_movemask_epi8(cr0).cast_unsigned())
+                    | (u64::from(_mm256_movemask_epi8(cr1).cast_unsigned()) << 32);
+                let cr_hi = u64::from(_mm256_movemask_epi8(cr2).cast_unsigned())
+                    | (u64::from(_mm256_movemask_epi8(cr3).cast_unsigned()) << 32);
+
+                if (pending_cr & !lf_lo) != 0 {
+                    line_starts.push(TextSize::from(offset));
+                }
+                // Within a 64-byte half, a `\r` at bit k < 63 is part of `\r\n` iff bit k+1 of
+                // `lf` is set. Bit 63 of `cr` is deferred to `pending_cr` for the next half/chunk.
+                let emit_lo = lf_lo | ((cr_lo & CLEAR_TOP_BIT_U64) & !(lf_lo >> 1));
+                pending_cr = cr_lo >> 63;
+                if emit_lo != 0 {
+                    push_mask(line_starts, offset + 1, emit_lo);
+                }
+
+                if (pending_cr & !lf_hi) != 0 {
+                    line_starts.push(TextSize::from(offset + 64));
+                }
+                let emit_hi = lf_hi | ((cr_hi & CLEAR_TOP_BIT_U64) & !(lf_hi >> 1));
+                pending_cr = cr_hi >> 63;
+                if emit_hi != 0 {
+                    push_mask(line_starts, offset + 65, emit_hi);
+                }
+            }
+        } else if pending_cr != 0 {
+            line_starts.push(TextSize::from(offset));
+            pending_cr = 0;
+        }
+        offset += 128;
+    }
+
+    let (chunks32, tail32) = rem.as_chunks::<32>();
+    for chunk in chunks32 {
+        // SAFETY: `chunk` is `[u8; 32]`, so an unaligned 32-byte load is within bounds.
+        let v = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>()) };
+        non_ascii_vec = _mm256_or_si256(non_ascii_vec, v);
+        let lf_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, lf_splat)).cast_unsigned();
+        let cr_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, cr_splat)).cast_unsigned();
+        if (pending_cr != 0) && ((lf_mask & 1) == 0) {
+            line_starts.push(TextSize::from(offset));
+        }
+        let emit = lf_mask | ((cr_mask & 0x7FFF_FFFF) & !(lf_mask >> 1));
+        pending_cr = u64::from(cr_mask >> 31);
+        if emit != 0 {
+            push_mask(line_starts, offset + 1, u64::from(emit));
+        }
+        offset += 32;
+    }
+    rem = tail32;
+
+    let mut has_non_ascii = _mm256_movemask_epi8(non_ascii_vec) != 0;
+    if let Some((chunk16, tail16)) = rem.split_first_chunk::<16>() {
+        let lf16 = _mm_set1_epi8(LF);
+        let cr16 = _mm_set1_epi8(CR);
+        // SAFETY: `chunk16` is `[u8; 16]`, so an unaligned 16-byte load is within bounds.
+        let v = unsafe { _mm_loadu_si128(chunk16.as_ptr().cast::<__m128i>()) };
+        has_non_ascii |= _mm_movemask_epi8(v) != 0;
+        let lf_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, lf16)).cast_unsigned();
+        let cr_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, cr16)).cast_unsigned();
+        if (pending_cr != 0) && ((lf_mask & 1) == 0) {
+            line_starts.push(TextSize::from(offset));
+        }
+        let emit = lf_mask | ((cr_mask & 0x7FFF) & !(lf_mask >> 1));
+        pending_cr = u64::from(cr_mask >> 15);
+        if emit != 0 {
+            push_mask(line_starts, offset + 1, u64::from(emit));
+        }
+        offset += 16;
+        rem = tail16;
+    }
+
+    let tail_non_ascii = scan_tail_scalar(rem, offset, pending_cr != 0, line_starts);
+    has_non_ascii || tail_non_ascii
+}
+
+/// Single-pass SSE2 scanner processing 64 bytes per iteration (4 x 16B) with 16B/scalar tails.
+/// Used on `x86_64` CPUs without AVX2 and for short inputs (`16..32` bytes).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+#[expect(unsafe_code, reason = "uses baseline x86_64 SSE2 intrinsics")]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadu_si128 performs an unaligned load"
+)]
+unsafe fn scan_sse2(bytes: &[u8], line_starts: &mut Vec<TextSize>) -> bool {
+    const LF: i8 = b'\n'.cast_signed();
+    const CR: i8 = b'\r'.cast_signed();
+    const CLEAR_TOP_BIT_U64: u64 = !(1u64 << 63);
+
+    let lf_splat = _mm_set1_epi8(LF);
+    let cr_splat = _mm_set1_epi8(CR);
+    let mut non_ascii_vec = _mm_setzero_si128();
+    let mut pending_cr: u64 = 0;
+    let mut offset: u32 = 0;
+
+    let (chunks64, rem64) = bytes.as_chunks::<64>();
+    for chunk in chunks64 {
+        let ptr = chunk.as_ptr();
+        // SAFETY: `chunk` is `[u8; 64]`, so unaligned 16-byte loads at offsets 0, 16, 32, 48
+        // are within bounds.
+        let (v0, v1, v2, v3) = unsafe {
+            (
+                _mm_loadu_si128(ptr.cast::<__m128i>()),
+                _mm_loadu_si128(ptr.add(16).cast::<__m128i>()),
+                _mm_loadu_si128(ptr.add(32).cast::<__m128i>()),
+                _mm_loadu_si128(ptr.add(48).cast::<__m128i>()),
+            )
+        };
+        let or01 = _mm_or_si128(v0, v1);
+        let or23 = _mm_or_si128(v2, v3);
+        non_ascii_vec = _mm_or_si128(non_ascii_vec, _mm_or_si128(or01, or23));
+
+        let lf0 = _mm_cmpeq_epi8(v0, lf_splat);
+        let lf1 = _mm_cmpeq_epi8(v1, lf_splat);
+        let lf2 = _mm_cmpeq_epi8(v2, lf_splat);
+        let lf3 = _mm_cmpeq_epi8(v3, lf_splat);
+
+        let cr0 = _mm_cmpeq_epi8(v0, cr_splat);
+        let cr1 = _mm_cmpeq_epi8(v1, cr_splat);
+        let cr2 = _mm_cmpeq_epi8(v2, cr_splat);
+        let cr3 = _mm_cmpeq_epi8(v3, cr_splat);
+
+        let any_lf = _mm_or_si128(_mm_or_si128(lf0, lf1), _mm_or_si128(lf2, lf3));
+        let any_cr = _mm_or_si128(_mm_or_si128(cr0, cr1), _mm_or_si128(cr2, cr3));
+        let any_nl = _mm_or_si128(any_lf, any_cr);
+
+        if _mm_movemask_epi8(any_nl) != 0 {
+            let lf_mask = u64::from(_mm_movemask_epi8(lf0).cast_unsigned())
+                | (u64::from(_mm_movemask_epi8(lf1).cast_unsigned()) << 16)
+                | (u64::from(_mm_movemask_epi8(lf2).cast_unsigned()) << 32)
+                | (u64::from(_mm_movemask_epi8(lf3).cast_unsigned()) << 48);
+
+            if _mm_movemask_epi8(any_cr) == 0 {
+                if pending_cr != 0 {
+                    if (lf_mask & 1) == 0 {
+                        line_starts.push(TextSize::from(offset));
+                    }
+                    pending_cr = 0;
+                }
+                if lf_mask != 0 {
+                    push_mask(line_starts, offset + 1, lf_mask);
+                }
+            } else {
+                let cr_mask = u64::from(_mm_movemask_epi8(cr0).cast_unsigned())
+                    | (u64::from(_mm_movemask_epi8(cr1).cast_unsigned()) << 16)
+                    | (u64::from(_mm_movemask_epi8(cr2).cast_unsigned()) << 32)
+                    | (u64::from(_mm_movemask_epi8(cr3).cast_unsigned()) << 48);
+
+                if (pending_cr & !lf_mask) != 0 {
+                    line_starts.push(TextSize::from(offset));
+                }
+                let emit = lf_mask | ((cr_mask & CLEAR_TOP_BIT_U64) & !(lf_mask >> 1));
+                pending_cr = cr_mask >> 63;
+                if emit != 0 {
+                    push_mask(line_starts, offset + 1, emit);
+                }
+            }
+        } else if pending_cr != 0 {
+            line_starts.push(TextSize::from(offset));
+            pending_cr = 0;
+        }
+        offset += 64;
+    }
+
+    let (chunks16, tail16) = rem64.as_chunks::<16>();
+    for chunk in chunks16 {
+        // SAFETY: `chunk` is `[u8; 16]`, so an unaligned 16-byte load is within bounds.
+        let v = unsafe { _mm_loadu_si128(chunk.as_ptr().cast::<__m128i>()) };
+        non_ascii_vec = _mm_or_si128(non_ascii_vec, v);
+        let lf_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, lf_splat)).cast_unsigned();
+        let cr_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, cr_splat)).cast_unsigned();
+        if (pending_cr != 0) && ((lf_mask & 1) == 0) {
+            line_starts.push(TextSize::from(offset));
+        }
+        let emit = lf_mask | ((cr_mask & 0x7FFF) & !(lf_mask >> 1));
+        pending_cr = u64::from(cr_mask >> 15);
+        if emit != 0 {
+            push_mask(line_starts, offset + 1, u64::from(emit));
+        }
+        offset += 16;
+    }
+
+    let tail_non_ascii = scan_tail_scalar(tail16, offset, pending_cr != 0, line_starts);
+    (_mm_movemask_epi8(non_ascii_vec) != 0) || tail_non_ascii
+}
+
 impl IndexKind {
     const fn is_ascii(self) -> bool {
         matches!(self, IndexKind::Ascii)
@@ -1057,5 +1428,114 @@ mod tests {
                 column: OneIndexed::from_zero_indexed(5)
             }
         );
+    }
+
+    fn reference_scan(text: &str) -> (Vec<TextSize>, bool) {
+        let mut starts = vec![TextSize::default()];
+        let bytes = text.as_bytes();
+        let mut has_non_ascii = false;
+        for (i, &b) in bytes.iter().enumerate() {
+            has_non_ascii |= !b.is_ascii();
+            if b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
+                #[expect(clippy::cast_possible_truncation)]
+                starts.push(TextSize::from((i as u32) + 1));
+            }
+        }
+        (starts, has_non_ascii)
+    }
+
+    fn assert_all_backends_match(text: &str) {
+        let (expected_starts, expected_non_ascii) = reference_scan(text);
+
+        let index = LineIndex::from_source_text(text);
+        assert_eq!(index.line_starts(), expected_starts.as_slice());
+        assert_eq!(!index.is_ascii(), expected_non_ascii);
+
+        let mut fb_starts = vec![TextSize::default()];
+        let fb_non_ascii = super::scan_lines_and_ascii_fallback(text.as_bytes(), &mut fb_starts);
+        assert_eq!(fb_starts, expected_starts);
+        assert_eq!(fb_non_ascii, expected_non_ascii);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut sse_starts = vec![TextSize::default()];
+            #[expect(unsafe_code, reason = "SSE2 is baseline on x86_64")]
+            let sse_non_ascii = unsafe { super::scan_sse2(text.as_bytes(), &mut sse_starts) };
+            assert_eq!(sse_starts, expected_starts);
+            assert_eq!(sse_non_ascii, expected_non_ascii);
+
+            if std::is_x86_feature_detected!("avx2") {
+                let mut avx_starts = vec![TextSize::default()];
+                #[expect(unsafe_code, reason = "AVX2 checked at runtime")]
+                let avx_non_ascii = unsafe { super::scan_avx2(text.as_bytes(), &mut avx_starts) };
+                assert_eq!(avx_starts, expected_starts);
+                assert_eq!(avx_non_ascii, expected_non_ascii);
+            }
+        }
+    }
+
+    #[test]
+    fn simd_chunk_boundaries_and_line_endings() {
+        // Basic, empty, single-byte, dense, and mixed CR/CRLF edge cases.
+        for case in [
+            "",
+            "a",
+            "\n",
+            "\r",
+            "\r\n",
+            "\r\r\n",
+            "\r\n\r",
+            "é",
+            "☃",
+            "🦀",
+            &"\n".repeat(300),
+            &"\r".repeat(300),
+            &"\r\n".repeat(150),
+            &"\r\r\n".repeat(100),
+            &"x".repeat(300),
+            &format!("{}x", "a".repeat(127)),
+        ] {
+            assert_all_backends_match(case);
+        }
+
+        // Sweep every offset 0..=260 so LF, CR, CRLF, trailing CR, and non-ASCII bytes hit
+        // every lane and straddle 16-, 32-, 64-, 128-, 160-, 192-, and 256-byte chunk boundaries.
+        for offset in 0..=260 {
+            let prefix = "a".repeat(offset);
+            assert_all_backends_match(&format!("{prefix}\nbbb"));
+            assert_all_backends_match(&format!("{prefix}\rbbb"));
+            assert_all_backends_match(&format!("{prefix}\r\nbbb"));
+            assert_all_backends_match(&format!("{prefix}\r"));
+            assert_all_backends_match(&format!("{prefix}\r\r\nbbb"));
+            assert_all_backends_match(&format!("{prefix}é"));
+            assert_all_backends_match(&format!("{prefix}é\r\nbbb"));
+        }
+
+        // Pending CR into an all-ASCII 128-byte block with no newlines (tests else-if pending_cr
+        // fast-skip path in both AVX2 128B and SSE2 64B loops).
+        for prefix_len in [63usize, 127, 191, 255] {
+            let text = format!("{}\r{}", "a".repeat(prefix_len), "b".repeat(200));
+            assert_all_backends_match(&text);
+            let text_lf = format!("{}\r\n{}", "a".repeat(prefix_len), "b".repeat(200));
+            assert_all_backends_match(&text_lf);
+        }
+
+        // Pending CR into an LF-only 128-byte block where byte 0 is `\n` vs non-`\n`.
+        for prefix_len in [63usize, 127] {
+            let cr_then_lf_at_0 = format!(
+                "{}\r\n{}c\n{}",
+                "a".repeat(prefix_len),
+                "b".repeat(50),
+                "d".repeat(90)
+            );
+            assert_all_backends_match(&cr_then_lf_at_0);
+            let cr_then_non_lf_then_lf = format!(
+                "{}\rx{}c\n{}",
+                "a".repeat(prefix_len),
+                "b".repeat(50),
+                "d".repeat(90)
+            );
+            assert_all_backends_match(&cr_then_non_lf_then_lf);
+        }
     }
 }
